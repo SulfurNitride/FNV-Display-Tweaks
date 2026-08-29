@@ -1,0 +1,16 @@
+#pragma once
+
+#include <cstdint>
+
+namespace FNVDT::Version {
+	inline constexpr const char* kName = "FNV Display Tweaks";
+	inline constexpr const char* kVersion = "@PROJECT_VERSION@";
+	inline constexpr std::uint32_t kPluginVersion =
+		@PROJECT_VERSION_MAJOR@ * 100 +
+		@PROJECT_VERSION_MINOR@ * 10 +
+		@PROJECT_VERSION_PATCH@;
+	inline constexpr const char* kRevision = "@FNVDT_GIT_REVISION@";
+	inline constexpr const char* kArchitecture = "x86";
+	inline constexpr const char* kBuildConfiguration = "Release";
+	inline constexpr const char* kRuntime = "FalloutNV-1.4.0.525";
+}

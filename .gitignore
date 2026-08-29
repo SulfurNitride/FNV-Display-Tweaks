@@ -1,0 +1,11 @@
+/build/
+/.vs/
+/docs/codex-session-handoff.md
+
+*.exp
+*.lib
+*.log
+*.obj
+*.pdb
+*.suo
+*.user

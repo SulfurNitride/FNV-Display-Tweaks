@@ -1,0 +1,30 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build FNV Display Tweaks
+        run: ./scripts/build-container.sh
+
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: FNVDisplayTweaks
+          if-no-files-found: error
+          path: |
+            build/FNVDisplayTweaks.dll
+            config/FNVDisplayTweaks.ini
