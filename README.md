@@ -1,9 +1,6 @@
 # FNV Display Tweaks
 
-FNV Display Tweaks is a focused xNVSE plugin for reliable D3D9 window and
-display behavior. It provides selectable internal resolution, monitor-sized
-borderless upscale, minimize prevention, and continued gameplay and audio while
-the window is unfocused. Should also work with DXVK.
+FNV Display Tweaks is a focused xNVSE plugin for reliable D3D9 window and display behavior. It provides selectable internal resolution, monitor-sized borderless upscale, minimize prevention, and continued gameplay and audio while the window is unfocused. Should also work with DXVK.
 
 ## Features
 
@@ -41,10 +38,7 @@ SizeToMonitor=1
 Resolution=1920x1080
 ```
 
-This renders at 1920x1080 and lets D3D9 scale the backbuffer into a
-monitor-sized borderless window. `Resolution=0x0` uses `FalloutPrefs.ini`.
-Choose an internal resolution with the monitor's aspect ratio; mismatched
-aspect ratios currently stretch.
+This renders at 1920x1080 and lets D3D9 scale the backbuffer into a monitor-sized borderless window. `Resolution=0x0` uses `FalloutPrefs.ini`. Choose an internal resolution with the monitor's aspect ratio; mismatched aspect ratios currently stretch.
 
 Window behavior is configured independently:
 
