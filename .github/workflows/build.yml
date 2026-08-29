@@ -20,11 +20,14 @@ jobs:
       - name: Build FNV Display Tweaks
         run: ./scripts/build-container.sh
 
-      - name: Upload plugin
+      - name: Stage mod-manager package
+        run: |
+          install -Dm644 build/FNVDisplayTweaks.dll package/NVSE/Plugins/FNVDisplayTweaks.dll
+          install -Dm644 config/FNVDisplayTweaks.ini package/NVSE/Plugins/FNVDisplayTweaks.ini
+
+      - name: Upload installable package
         uses: actions/upload-artifact@v4
         with:
           name: FNVDisplayTweaks
           if-no-files-found: error
-          path: |
-            build/FNVDisplayTweaks.dll
-            config/FNVDisplayTweaks.ini
+          path: package/
