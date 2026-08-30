@@ -4,6 +4,7 @@
 #include "GameState.hpp"
 #include "Geometry.hpp"
 #include "INIUtils.hpp"
+#include "Resolution.hpp"
 #include "SafeWrite.hpp"
 
 #include <Windows.h>
@@ -132,13 +133,8 @@ namespace FNVDT::DisplayTweaks {
 		uint32_t lastAspectInternalHeight = 0;
 		uint32_t lastAspectOutputWidth = 0;
 		uint32_t lastAspectOutputHeight = 0;
-		enum class ResolutionConsistency {
-			Unknown,
-			Consistent,
-			Failed
-		};
-		ResolutionConsistency resolutionConsistency =
-			ResolutionConsistency::Unknown;
+		Resolution::Decision resolutionDecision = Resolution::Decision::Failed;
+		bool resolutionDecisionKnown = false;
 		uint32_t lastConsistencyWidth = UINT32_MAX;
 		uint32_t lastConsistencyHeight = UINT32_MAX;
 		int cursorFocusState = -1;
@@ -795,6 +791,92 @@ namespace FNVDT::DisplayTweaks {
 			exStyle |= WS_EX_APPWINDOW;
 		}
 
+		bool SetWindowValue(
+			HWND window, int index, LONG_PTR value, DWORD& error) {
+			SetLastError(ERROR_SUCCESS);
+			const LONG_PTR previous = SetWindowLongPtrA(window, index, value);
+			error = GetLastError();
+			return previous != 0 || error == ERROR_SUCCESS;
+		}
+
+		bool ApplyBorderlessWindow(HWND window, const char* reason) {
+			if (!window)
+				return false;
+
+			const DWORD previousStyle = static_cast<DWORD>(
+				GetWindowLongPtrA(window, GWL_STYLE));
+			const DWORD previousExStyle = static_cast<DWORD>(
+				GetWindowLongPtrA(window, GWL_EXSTYLE));
+			DWORD desiredStyle = previousStyle;
+			DWORD desiredExStyle = previousExStyle;
+			MakeBorderlessStyle(desiredStyle, desiredExStyle);
+
+			DWORD styleError = ERROR_SUCCESS;
+			DWORD exStyleError = ERROR_SUCCESS;
+			const bool styleApplied = previousStyle == desiredStyle ||
+				SetWindowValue(window, GWL_STYLE,
+					static_cast<LONG_PTR>(desiredStyle), styleError);
+			const bool exStyleApplied = previousExStyle == desiredExStyle ||
+				SetWindowValue(window, GWL_EXSTYLE,
+					static_cast<LONG_PTR>(desiredExStyle), exStyleError);
+
+			RECT before = {};
+			if (!GetWindowRect(window, &before)) {
+				Diagnostics::WriteEvent(
+					"event=window-borderless-apply status=failed reason=get-window-rect");
+				return false;
+			}
+			RECT target = before;
+			const int currentWidth = before.right - before.left;
+			const int currentHeight = before.bottom - before.top;
+			if (config.borderlessUpscale || config.sizeToMonitor) {
+				(void)GetOutputBounds(
+					before.left, before.top, currentWidth, currentHeight, target);
+			}
+			else if (internalWidth && internalHeight) {
+				target.right = target.left + static_cast<LONG>(internalWidth);
+				target.bottom = target.top + static_cast<LONG>(internalHeight);
+			}
+
+			SetLastError(ERROR_SUCCESS);
+			const bool positionApplied = SetWindowPos(
+				window, nullptr, target.left, target.top,
+				target.right - target.left, target.bottom - target.top,
+				SWP_FRAMECHANGED | SWP_NOSENDCHANGING | SWP_NOACTIVATE |
+					SWP_NOOWNERZORDER | SWP_NOZORDER) != FALSE;
+			const DWORD positionError = positionApplied
+				? ERROR_SUCCESS : GetLastError();
+
+			RECT after = {};
+			const bool haveAfter = GetWindowRect(window, &after) != FALSE;
+			const DWORD finalStyle = static_cast<DWORD>(
+				GetWindowLongPtrA(window, GWL_STYLE));
+			const DWORD finalExStyle = static_cast<DWORD>(
+				GetWindowLongPtrA(window, GWL_EXSTYLE));
+			const bool finalMatches = haveAfter && EqualRect(&after, &target) &&
+				finalStyle == desiredStyle && finalExStyle == desiredExStyle;
+			const bool callsSucceeded =
+				styleApplied && exStyleApplied && positionApplied;
+
+			char event[512] = {};
+			sprintf_s(event,
+				"event=window-borderless-apply status=%s reason=%s style=%08lX->%08lX exstyle=%08lX->%08lX before=%ld,%ld,%ld,%ld target=%ld,%ld,%ld,%ld after=%ld,%ld,%ld,%ld errors=%lu,%lu,%lu",
+				!callsSucceeded ? "failed" : finalMatches ? "applied" : "mismatch",
+				reason ? reason : "unknown",
+				static_cast<unsigned long>(previousStyle),
+				static_cast<unsigned long>(finalStyle),
+				static_cast<unsigned long>(previousExStyle),
+				static_cast<unsigned long>(finalExStyle),
+				before.left, before.top, before.right, before.bottom,
+				target.left, target.top, target.right, target.bottom,
+				after.left, after.top, after.right, after.bottom,
+				static_cast<unsigned long>(styleError),
+				static_cast<unsigned long>(exStyleError),
+				static_cast<unsigned long>(positionError));
+			Diagnostics::WriteEvent(event);
+			return callsSucceeded && finalMatches;
+		}
+
 		bool __cdecl ForceWindowedHook() {
 			return false;
 		}
@@ -809,25 +891,27 @@ namespace FNVDT::DisplayTweaks {
 				const bool preferenceObserved =
 					resolutionPreferenceWidthLogged &&
 					resolutionPreferenceHeightLogged;
-				const bool dimensionsMatch =
-					parameters->BackBufferWidth == internalWidth &&
-					parameters->BackBufferHeight == internalHeight;
-				const ResolutionConsistency nextConsistency =
-					preferenceObserved && dimensionsMatch
-						? ResolutionConsistency::Consistent
-						: ResolutionConsistency::Failed;
-				const bool changed = nextConsistency != resolutionConsistency ||
+				const Resolution::Decision nextDecision = Resolution::Decide(
+					preferenceObserved,
+					parameters->BackBufferWidth, parameters->BackBufferHeight,
+					internalWidth, internalHeight);
+				const bool changed = !resolutionDecisionKnown ||
+					nextDecision != resolutionDecision ||
 					parameters->BackBufferWidth != lastConsistencyWidth ||
 					parameters->BackBufferHeight != lastConsistencyHeight;
-				resolutionConsistency = nextConsistency;
+				resolutionDecision = nextDecision;
+				resolutionDecisionKnown = true;
 				lastConsistencyWidth = parameters->BackBufferWidth;
 				lastConsistencyHeight = parameters->BackBufferHeight;
 				if (changed) {
 					char event[224] = {};
 					sprintf_s(event,
 						"event=resolution-consistency status=%s preferences=%u requested=%ux%u internal=%lux%lu",
-						nextConsistency == ResolutionConsistency::Consistent
-							? "consistent" : "failed-closed",
+						nextDecision == Resolution::Decision::Consistent
+							? "consistent"
+							: nextDecision == Resolution::Decision::Corrected
+								? "corrected"
+								: "failed-closed",
 						preferenceObserved ? 1u : 0u,
 						parameters->BackBufferWidth,
 						parameters->BackBufferHeight,
@@ -841,7 +925,7 @@ namespace FNVDT::DisplayTweaks {
 				parameters->FullScreen_RefreshRateInHz = 0;
 			}
 			if (HasResolutionOverride() &&
-				resolutionConsistency != ResolutionConsistency::Failed) {
+				Resolution::CanApply(resolutionDecision)) {
 				parameters->BackBufferWidth = internalWidth;
 				parameters->BackBufferHeight = internalHeight;
 			}
@@ -981,7 +1065,8 @@ namespace FNVDT::DisplayTweaks {
 				applied = SetWindowPos(
 					mainWindow, nullptr, output.left, output.top,
 					output.right - output.left, output.bottom - output.top,
-					SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER) != FALSE;
+					SWP_FRAMECHANGED | SWP_NOSENDCHANGING | SWP_NOACTIVATE |
+						SWP_NOOWNERZORDER | SWP_NOZORDER) != FALSE;
 			}
 
 			char event[320] = {};
@@ -1144,37 +1229,7 @@ namespace FNVDT::DisplayTweaks {
 			if (!window || mainWindow)
 				return;
 
-			DWORD style = static_cast<DWORD>(
-				GetWindowLongPtrA(window, GWL_STYLE));
-			DWORD exStyle = static_cast<DWORD>(
-				GetWindowLongPtrA(window, GWL_EXSTYLE));
-			MakeBorderlessStyle(style, exStyle);
-			SetWindowLongPtrA(window, GWL_STYLE, static_cast<LONG_PTR>(style));
-			SetWindowLongPtrA(window, GWL_EXSTYLE, static_cast<LONG_PTR>(exStyle));
-
-			RECT rect = {};
-			GetWindowRect(window, &rect);
-			int x = rect.left;
-			int y = rect.top;
-			int width = rect.right - rect.left;
-			int height = rect.bottom - rect.top;
-			if (config.borderlessUpscale || config.sizeToMonitor) {
-				RECT output = {};
-				if (GetOutputBounds(x, y, width, height, output)) {
-					x = output.left;
-					y = output.top;
-					width = output.right - output.left;
-					height = output.bottom - output.top;
-				}
-			}
-			else if (internalWidth && internalHeight) {
-				width = static_cast<int>(internalWidth);
-				height = static_cast<int>(internalHeight);
-			}
-
-			SetWindowPos(window, nullptr, x, y, width, height,
-				SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
-				SWP_NOZORDER);
+			(void)ApplyBorderlessWindow(window, "d3d-discovery");
 			FinalizeMainWindow(window);
 		}
 
@@ -1215,7 +1270,8 @@ namespace FNVDT::DisplayTweaks {
 
 		BOOL WINAPI GetClientRectHook(HWND window, LPRECT rect) {
 			if (config.borderlessUpscale &&
-				resolutionConsistency != ResolutionConsistency::Failed &&
+				(!HasResolutionOverride() ||
+					Resolution::CanApply(resolutionDecision)) &&
 				window == mainWindow && rect &&
 				internalWidth && internalHeight) {
 				rect->left = 0;
@@ -1237,6 +1293,8 @@ namespace FNVDT::DisplayTweaks {
 			}
 			ApplyPresentationParameters(parameters);
 			const HRESULT result = original(device, parameters);
+			if (SUCCEEDED(result) && config.borderless && mainWindow)
+				(void)ApplyBorderlessWindow(mainWindow, "post-d3d-reset");
 			char event[160] = {};
 			sprintf_s(event,
 				"event=d3d9-reset result=%08lX backbuffer=%ux%u windowed=%u interval=%u",
@@ -1315,6 +1373,10 @@ namespace FNVDT::DisplayTweaks {
 			const HRESULT result = original(
 				direct3D, adapter, deviceType, focusWindow, behaviorFlags,
 				parameters, device);
+			if (SUCCEEDED(result) && config.borderless &&
+				mainWindow == renderWindow) {
+				(void)ApplyBorderlessWindow(renderWindow, "post-d3d-create");
+			}
 			if (SUCCEEDED(result) && device)
 				PatchDeviceVTable(*device);
 
@@ -1364,6 +1426,10 @@ namespace FNVDT::DisplayTweaks {
 				parameters,
 				parameters && parameters->Windowed ? nullptr : fullscreenDisplayMode,
 				device);
+			if (SUCCEEDED(result) && config.borderless &&
+				mainWindow == renderWindow) {
+				(void)ApplyBorderlessWindow(renderWindow, "post-d3d-create-ex");
+			}
 			if (SUCCEEDED(result) && device)
 				PatchDeviceVTable(*device);
 			char event[128] = {};
