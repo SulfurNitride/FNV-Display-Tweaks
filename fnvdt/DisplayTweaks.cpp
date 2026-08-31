@@ -112,6 +112,7 @@ namespace FNVDT::DisplayTweaks {
 		size_t deviceHookRecordCount = 0;
 		SRWLOCK d3dHookLock = SRWLOCK_INIT;
 		HWND mainWindow = nullptr;
+		HWND deviceWindow = nullptr;
 		WNDPROC originalWindowProc = nullptr;
 		uint32_t internalWidth = 0;
 		uint32_t internalHeight = 0;
@@ -813,12 +814,14 @@ namespace FNVDT::DisplayTweaks {
 
 			DWORD styleError = ERROR_SUCCESS;
 			DWORD exStyleError = ERROR_SUCCESS;
-			const bool styleApplied = previousStyle == desiredStyle ||
-				SetWindowValue(window, GWL_STYLE,
+			if (previousStyle != desiredStyle) {
+				(void)SetWindowValue(window, GWL_STYLE,
 					static_cast<LONG_PTR>(desiredStyle), styleError);
-			const bool exStyleApplied = previousExStyle == desiredExStyle ||
-				SetWindowValue(window, GWL_EXSTYLE,
+			}
+			if (previousExStyle != desiredExStyle) {
+				(void)SetWindowValue(window, GWL_EXSTYLE,
 					static_cast<LONG_PTR>(desiredExStyle), exStyleError);
+			}
 
 			RECT before = {};
 			if (!GetWindowRect(window, &before)) {
@@ -855,8 +858,10 @@ namespace FNVDT::DisplayTweaks {
 				GetWindowLongPtrA(window, GWL_EXSTYLE));
 			const bool finalMatches = haveAfter && EqualRect(&after, &target) &&
 				finalStyle == desiredStyle && finalExStyle == desiredExStyle;
-			const bool callsSucceeded =
-				styleApplied && exStyleApplied && positionApplied;
+			// SetWindowLongPtr can dispatch nested window messages which overwrite
+			// last-error even when a zero-valued previous style was returned on
+			// success. The queried final styles are authoritative here.
+			const bool callsSucceeded = positionApplied && haveAfter;
 
 			char event[512] = {};
 			sprintf_s(event,
@@ -1225,12 +1230,39 @@ namespace FNVDT::DisplayTweaks {
 			return true;
 		}
 
+		HWND GetTopLevelWindow(HWND window) {
+			if (!window)
+				return nullptr;
+
+			HWND root = GetAncestor(window, GA_ROOT);
+			return root && IsWindow(root) ? root : window;
+		}
+
 		void ConvertExistingWindow(HWND window) {
-			if (!window || mainWindow)
+			if (!window)
 				return;
 
-			(void)ApplyBorderlessWindow(window, "d3d-discovery");
-			FinalizeMainWindow(window);
+			deviceWindow = window;
+			if (mainWindow)
+				return;
+
+			HWND outputWindow = GetTopLevelWindow(window);
+			const DWORD renderStyle = static_cast<DWORD>(
+				GetWindowLongPtrA(window, GWL_STYLE));
+			const DWORD outputStyle = static_cast<DWORD>(
+				GetWindowLongPtrA(outputWindow, GWL_STYLE));
+			char event[256] = {};
+			sprintf_s(event,
+				"event=window-target render=%p output=%p relation=%s render-style=%08lX output-style=%08lX",
+				reinterpret_cast<void*>(window),
+				reinterpret_cast<void*>(outputWindow),
+				window == outputWindow ? "same" : "root-ancestor",
+				static_cast<unsigned long>(renderStyle),
+				static_cast<unsigned long>(outputStyle));
+			Diagnostics::WriteEvent(event);
+
+			(void)ApplyBorderlessWindow(outputWindow, "d3d-discovery");
+			FinalizeMainWindow(outputWindow);
 		}
 
 		HWND WINAPI CreateWindowExAHook(
@@ -1272,7 +1304,7 @@ namespace FNVDT::DisplayTweaks {
 			if (config.borderlessUpscale &&
 				(!HasResolutionOverride() ||
 					Resolution::CanApply(resolutionDecision)) &&
-				window == mainWindow && rect &&
+				(window == mainWindow || window == deviceWindow) && rect &&
 				internalWidth && internalHeight) {
 				rect->left = 0;
 				rect->top = 0;
@@ -1365,7 +1397,7 @@ namespace FNVDT::DisplayTweaks {
 			HWND renderWindow = parameters && parameters->hDeviceWindow
 				? parameters->hDeviceWindow
 				: focusWindow;
-			if (config.borderless && !mainWindow && IsWindow(renderWindow)) {
+			if (config.borderless && IsWindow(renderWindow)) {
 				Diagnostics::WriteEvent(
 					"event=window-discovery source=d3d9-create-device");
 				ConvertExistingWindow(renderWindow);
@@ -1373,9 +1405,8 @@ namespace FNVDT::DisplayTweaks {
 			const HRESULT result = original(
 				direct3D, adapter, deviceType, focusWindow, behaviorFlags,
 				parameters, device);
-			if (SUCCEEDED(result) && config.borderless &&
-				mainWindow == renderWindow) {
-				(void)ApplyBorderlessWindow(renderWindow, "post-d3d-create");
+			if (SUCCEEDED(result) && config.borderless && mainWindow) {
+				(void)ApplyBorderlessWindow(mainWindow, "post-d3d-create");
 			}
 			if (SUCCEEDED(result) && device)
 				PatchDeviceVTable(*device);
@@ -1416,7 +1447,7 @@ namespace FNVDT::DisplayTweaks {
 			HWND renderWindow = parameters && parameters->hDeviceWindow
 				? parameters->hDeviceWindow
 				: focusWindow;
-			if (config.borderless && !mainWindow && IsWindow(renderWindow)) {
+			if (config.borderless && IsWindow(renderWindow)) {
 				Diagnostics::WriteEvent(
 					"event=window-discovery source=d3d9-create-device-ex");
 				ConvertExistingWindow(renderWindow);
@@ -1426,9 +1457,8 @@ namespace FNVDT::DisplayTweaks {
 				parameters,
 				parameters && parameters->Windowed ? nullptr : fullscreenDisplayMode,
 				device);
-			if (SUCCEEDED(result) && config.borderless &&
-				mainWindow == renderWindow) {
-				(void)ApplyBorderlessWindow(renderWindow, "post-d3d-create-ex");
+			if (SUCCEEDED(result) && config.borderless && mainWindow) {
+				(void)ApplyBorderlessWindow(mainWindow, "post-d3d-create-ex");
 			}
 			if (SUCCEEDED(result) && device)
 				PatchDeviceVTable(*device);
