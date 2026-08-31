@@ -34,7 +34,7 @@ SizeToMonitor=1
 Resolution=1920x1080
 ```
 
-This renders at 1920x1080 and lets D3D9 scale the backbuffer into a monitor-sized borderless window. `Resolution=0x0` uses the active `FalloutPrefs.ini`; with MO2 profile-specific INI files enabled, MO2 supplies the selected profile's copy through the normal game path. `FalloutCustom.ini` and its `bBorderLess` setting are not used by this plugin. Choose an internal resolution with the monitor's aspect ratio; mismatched aspect ratios currently stretch.
+This renders at 1920x1080 and lets D3D9 scale the backbuffer into a monitor-sized borderless window. `Resolution=0x0` uses the active `FalloutPrefs.ini`; with MO2 profile-specific INI files enabled, MO2 supplies the selected profile's copy through the normal game path. When JIP LN NVSE later applies conflicting `iSize W`, `iSize H`, or `bFull Screen` values from `FalloutCustom.ini`, an explicit display-tweaks resolution and borderless mode take precedence so the UI layout and D3D9 backbuffer remain consistent. The `bBorderLess` setting is not used by this plugin. Choose an internal resolution with the monitor's aspect ratio; mismatched aspect ratios currently stretch.
 
 Window behavior is configured independently:
 

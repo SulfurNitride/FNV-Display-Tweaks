@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace FNVDT::DisplayTweaks {
 	namespace {
@@ -37,8 +38,13 @@ namespace FNVDT::DisplayTweaks {
 			D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*, IDirect3DDevice9Ex**);
 		using ResetDevice_t = HRESULT(STDMETHODCALLTYPE*)(
 			IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+		using StartupSettingsProcessor_t = bool(__cdecl*)();
 
 		constexpr uintptr_t kFullscreenSettingGetter = 0x00446E10;
+		constexpr uintptr_t kStartupSettingsCall = 0x0086AC60;
+		constexpr uintptr_t kResolutionHeightSetting = 0x011C718C;
+		constexpr uintptr_t kResolutionWidthSetting = 0x011C73DC;
+		constexpr uintptr_t kFullscreenSetting = 0x011C77B4;
 		constexpr uintptr_t kActiveWindowBranch = 0x0086B34F;
 		constexpr uintptr_t kGetProcAddressIAT = 0x00FDF0AC;
 		constexpr uintptr_t kGetPrivateProfileIntAIAT = 0x00FDF0C4;
@@ -122,6 +128,9 @@ namespace FNVDT::DisplayTweaks {
 		bool resolutionPreferenceWidthLogged = false;
 		bool resolutionPreferenceHeightLogged = false;
 		bool fullscreenPreferenceLogged = false;
+		bool startupSettingsHookInstalled = false;
+		bool startupSettingsSynchronized = false;
+		StartupSettingsProcessor_t originalStartupSettingsProcessor = nullptr;
 		bool rendererModuleLogged = false;
 		bool adapterLogged = false;
 		bool focusSuppressionLogged = false;
@@ -514,6 +523,81 @@ namespace FNVDT::DisplayTweaks {
 			Diagnostics::WriteEvent(event);
 		}
 
+		struct EngineSetting {
+			void** vtable;
+			union {
+				uint32_t unsignedValue;
+				int32_t integerValue;
+				float floatValue;
+				char* stringValue;
+			} data;
+			const char* name;
+		};
+
+		static_assert(sizeof(EngineSetting) == 0x0C,
+			"Unexpected engine setting layout");
+
+		bool ValidateEngineSetting(
+			EngineSetting* setting, const char* expectedName) {
+			return setting && setting->name && expectedName &&
+				_stricmp(setting->name, expectedName) == 0;
+		}
+
+		void SynchronizeStartupDisplaySettings() {
+			auto* width = reinterpret_cast<EngineSetting*>(
+				kResolutionWidthSetting);
+			auto* height = reinterpret_cast<EngineSetting*>(
+				kResolutionHeightSetting);
+			auto* fullscreen = reinterpret_cast<EngineSetting*>(
+				kFullscreenSetting);
+			const bool resolutionSettingsValid =
+				ValidateEngineSetting(width, "iSize W:Display") &&
+				ValidateEngineSetting(height, "iSize H:Display");
+			const bool fullscreenSettingValid =
+				ValidateEngineSetting(fullscreen, "bFull Screen:Display");
+
+			if ((HasResolutionOverride() && !resolutionSettingsValid) ||
+				(config.borderless && !fullscreenSettingValid)) {
+				Diagnostics::WriteEvent(
+					"event=startup-display-settings status=rejected reason=setting-signature");
+				return;
+			}
+
+			const uint32_t previousWidth = resolutionSettingsValid
+				? width->data.unsignedValue : 0;
+			const uint32_t previousHeight = resolutionSettingsValid
+				? height->data.unsignedValue : 0;
+			const uint32_t previousFullscreen = fullscreenSettingValid
+				? fullscreen->data.unsignedValue : 0;
+			if (HasResolutionOverride()) {
+				width->data.unsignedValue = config.resolutionWidth;
+				height->data.unsignedValue = config.resolutionHeight;
+			}
+			if (config.borderless)
+				fullscreen->data.unsignedValue = 0;
+
+			if (!startupSettingsSynchronized) {
+				startupSettingsSynchronized = true;
+				char event[320] = {};
+				sprintf_s(event,
+					"event=startup-display-settings status=synchronized previous=%lux%lu fullscreen=%lu internal=%lux%lu windowed=%u",
+					static_cast<unsigned long>(previousWidth),
+					static_cast<unsigned long>(previousHeight),
+					static_cast<unsigned long>(previousFullscreen),
+					static_cast<unsigned long>(config.resolutionWidth),
+					static_cast<unsigned long>(config.resolutionHeight),
+					config.borderless ? 1u : 0u);
+				Diagnostics::WriteEvent(event);
+			}
+		}
+
+		bool __cdecl StartupSettingsProcessorHook() {
+			const bool result = originalStartupSettingsProcessor
+				? originalStartupSettingsProcessor()
+				: false;
+			SynchronizeStartupDisplaySettings();
+			return result;
+		}
 		void ResolvePreferenceResolution(LPCSTR fileName) {
 			if (resolutionResolved)
 				return;
@@ -1238,6 +1322,47 @@ namespace FNVDT::DisplayTweaks {
 			return root && IsWindow(root) ? root : window;
 		}
 
+		bool ResizeRenderChildToOutput(
+			HWND renderWindow, HWND outputWindow, const char* reason) {
+			if (!config.borderlessUpscale || !renderWindow || !outputWindow ||
+				renderWindow == outputWindow)
+				return true;
+
+			RECT outputClient = {};
+			if (!GetClientRect(outputWindow, &outputClient)) {
+				Diagnostics::WriteEvent(
+					"event=render-child-resize status=failed reason=get-output-client");
+				return false;
+			}
+			const int width = outputClient.right - outputClient.left;
+			const int height = outputClient.bottom - outputClient.top;
+			if (width <= 0 || height <= 0) {
+				Diagnostics::WriteEvent(
+					"event=render-child-resize status=failed reason=empty-output-client");
+				return false;
+			}
+
+			const bool applied = SetWindowPos(
+				renderWindow, nullptr, 0, 0, width, height,
+				SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER) != FALSE;
+			const DWORD positionError = applied ? ERROR_SUCCESS : GetLastError();
+			RECT renderClient = {};
+			const bool measured = GetClientRect(renderWindow, &renderClient) != FALSE;
+			const bool finalMatches = applied && measured &&
+				renderClient.right - renderClient.left == width &&
+				renderClient.bottom - renderClient.top == height;
+			char event[320] = {};
+			sprintf_s(event,
+				"event=render-child-resize status=%s reason=%s target=%dx%d actual=%ldx%ld error=%lu",
+				finalMatches ? "applied" : "failed",
+				reason ? reason : "unknown", width, height,
+				renderClient.right - renderClient.left,
+				renderClient.bottom - renderClient.top,
+				static_cast<unsigned long>(positionError));
+			Diagnostics::WriteEvent(event);
+			return finalMatches;
+		}
+
 		void ConvertExistingWindow(HWND window) {
 			if (!window)
 				return;
@@ -1262,6 +1387,8 @@ namespace FNVDT::DisplayTweaks {
 			Diagnostics::WriteEvent(event);
 
 			(void)ApplyBorderlessWindow(outputWindow, "d3d-discovery");
+			(void)ResizeRenderChildToOutput(
+				window, outputWindow, "d3d-discovery");
 			FinalizeMainWindow(outputWindow);
 		}
 
@@ -1325,8 +1452,11 @@ namespace FNVDT::DisplayTweaks {
 			}
 			ApplyPresentationParameters(parameters);
 			const HRESULT result = original(device, parameters);
-			if (SUCCEEDED(result) && config.borderless && mainWindow)
+			if (SUCCEEDED(result) && config.borderless && mainWindow) {
 				(void)ApplyBorderlessWindow(mainWindow, "post-d3d-reset");
+				(void)ResizeRenderChildToOutput(
+					deviceWindow, mainWindow, "post-d3d-reset");
+			}
 			char event[160] = {};
 			sprintf_s(event,
 				"event=d3d9-reset result=%08lX backbuffer=%ux%u windowed=%u interval=%u",
@@ -1407,6 +1537,8 @@ namespace FNVDT::DisplayTweaks {
 				parameters, device);
 			if (SUCCEEDED(result) && config.borderless && mainWindow) {
 				(void)ApplyBorderlessWindow(mainWindow, "post-d3d-create");
+				(void)ResizeRenderChildToOutput(
+					deviceWindow, mainWindow, "post-d3d-create");
 			}
 			if (SUCCEEDED(result) && device)
 				PatchDeviceVTable(*device);
@@ -1459,6 +1591,8 @@ namespace FNVDT::DisplayTweaks {
 				device);
 			if (SUCCEEDED(result) && config.borderless && mainWindow) {
 				(void)ApplyBorderlessWindow(mainWindow, "post-d3d-create-ex");
+				(void)ResizeRenderChildToOutput(
+					deviceWindow, mainWindow, "post-d3d-create-ex");
 			}
 			if (SUCCEEDED(result) && device)
 				PatchDeviceVTable(*device);
@@ -1820,6 +1954,69 @@ namespace FNVDT::DisplayTweaks {
 			config.fastExit ? 1u : 0u);
 		Diagnostics::WriteEvent(event);
 		return true;
+	}
+
+	void InstallPostLoadHooks() {
+		if (!HasResolutionOverride() && !config.borderless)
+			return;
+		if (*reinterpret_cast<const uint8_t*>(kStartupSettingsCall) != 0xE8) {
+			Diagnostics::WriteEvent(
+				"event=startup-display-hook status=failed reason=unexpected-call-site");
+			return;
+		}
+
+		const int32_t existingDisplacement =
+			*reinterpret_cast<const int32_t*>(kStartupSettingsCall + 1);
+		const uintptr_t existingTarget = kStartupSettingsCall + 5 +
+			static_cast<intptr_t>(existingDisplacement);
+		if (existingTarget == reinterpret_cast<uintptr_t>(
+				StartupSettingsProcessorHook)) {
+			startupSettingsHookInstalled = true;
+			return;
+		}
+		if (startupSettingsHookInstalled) {
+			Diagnostics::WriteEvent(
+				"event=startup-display-hook status=interposed action=rechain");
+			startupSettingsHookInstalled = false;
+		}
+
+		const intptr_t replacementDisplacement =
+			reinterpret_cast<uintptr_t>(StartupSettingsProcessorHook) -
+			(kStartupSettingsCall + 5);
+		if (replacementDisplacement <
+				(std::numeric_limits<int32_t>::min)() ||
+			replacementDisplacement >
+				(std::numeric_limits<int32_t>::max)()) {
+			Diagnostics::WriteEvent(
+				"event=startup-display-hook status=failed reason=target-out-of-range");
+			return;
+		}
+
+		originalStartupSettingsProcessor =
+			reinterpret_cast<StartupSettingsProcessor_t>(existingTarget);
+		uint8_t patch[5] = {0xE8, 0, 0, 0, 0};
+		const int32_t relative =
+			static_cast<int32_t>(replacementDisplacement);
+		memcpy(patch + 1, &relative, sizeof(relative));
+		startupSettingsHookInstalled = Memory::WriteBuffer(
+			kStartupSettingsCall, patch, sizeof(patch));
+		if (!startupSettingsHookInstalled) {
+			originalStartupSettingsProcessor = nullptr;
+			Diagnostics::WriteEvent(
+				"event=startup-display-hook status=failed reason=write-rejected");
+			return;
+		}
+
+		char owner[MAX_PATH] = {};
+		const bool ownerKnown = GetFunctionOwnerName(
+			reinterpret_cast<const void*>(existingTarget), owner,
+			_countof(owner));
+		char event[256] = {};
+		sprintf_s(event,
+			"event=startup-display-hook status=installed chained-target=%08lX owner=%s",
+			static_cast<unsigned long>(existingTarget),
+			ownerKnown ? owner : "unknown");
+		Diagnostics::WriteEvent(event);
 	}
 
 	void CheckHookHealth(const char* stage) {

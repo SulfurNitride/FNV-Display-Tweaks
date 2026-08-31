@@ -20,7 +20,13 @@ namespace {
 		if (message) {
 			FNVDT::Diagnostics::HandleNVSEMessage(message->type);
 			if (message->type == NVSEMessagingInterface::kMessage_PostLoad) {
+				FNVDT::DisplayTweaks::InstallPostLoadHooks();
 				FNVDT::DisplayTweaks::CheckHookHealth("post-load");
+			}
+			else if (message->type ==
+				NVSEMessagingInterface::kMessage_PostPostLoad) {
+				FNVDT::DisplayTweaks::InstallPostLoadHooks();
+				FNVDT::DisplayTweaks::CheckHookHealth("post-post-load");
 			}
 			else if (message->type ==
 				NVSEMessagingInterface::kMessage_DeferredInit) {
